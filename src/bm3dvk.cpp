@@ -650,11 +650,17 @@ Params parseParams(const ArgReader& args, const VSVideoInfo& vi, bool wiener) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Kernel configuration
 
+// The planes a stage filters at one size, with the groups of one block matching: all planes, or of sub-sampled YUV input the luma plane or the chroma planes.
+enum class StagePlanes { all, luma, chroma };
+
 struct Plan {
     int width{};
     int height{};
     int planes{};
     std::vector<int> activePlanes;
+    bool opp{}; // RGB input, filtered in the opponent color space
+    int reduceW{}; // a chroma stage's window plane 0 averages 2^reduceW x 2^reduceH luma samples, which block matching takes
+    int reduceH{};
     bool fp16Input{};
     bool fp16Math{};
     bool zScalar{};
@@ -782,15 +788,22 @@ std::pair<int, int> itemShape(int cols, int rows, int windows, int step, int blo
     return best;
 }
 
-Plan makePlan(const Params& p, const VSVideoInfo& vi, const Gpu& gpu) {
+// The plan of the stage filtering `planes` of vi, p.activeMask holding the planes it filters. A chroma stage's windows hold the luma plane reduced to the
+// chroma planes' size as plane 0, besides the chroma planes.
+Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const Gpu& gpu) {
     const bool fp16Input = vi.format.bitsPerSample == 16;
-    Plan plan{.width = vi.width, .height = vi.height, .planes = vi.format.numPlanes, .fp16Input = fp16Input, .fp16Math = gpu.fp16Math && fp16Input,
-              .slots = std::min(p.radius * 2 + 1, vi.numFrames)};
+    const int reduceW = planes == StagePlanes::chroma ? vi.format.subSamplingW : 0;
+    const int reduceH = planes == StagePlanes::chroma ? vi.format.subSamplingH : 0;
+    Plan plan{.width = vi.width >> reduceW, .height = vi.height >> reduceH, .planes = planes == StagePlanes::luma ? 1 : vi.format.numPlanes,
+              .opp = vi.format.colorFamily == cfRGB, .reduceW = reduceW, .reduceH = reduceH, .fp16Input = fp16Input,
+              .fp16Math = gpu.fp16Math && fp16Input, .slots = std::min(p.radius * 2 + 1, vi.numFrames)};
+    if (p.blockSize > plan.width || p.blockSize > plan.height)
+        fail("\"block_size\" must not exceed the width or height of the chroma planes, as they are filtered");
     // Single precision groups run the codelet z-pass on single lines (Z_SCALAR in shaders.h), which halves the registers a line pair takes.
     plan.zScalar = !plan.fp16Math;
 
-    plan.refCols = divCeil(vi.width - p.blockSize, p.blockStep) + 1;
-    plan.refRows = divCeil(vi.height - p.blockSize, p.blockStep) + 1;
+    plan.refCols = divCeil(plan.width - p.blockSize, p.blockStep) + 1;
+    plan.refRows = divCeil(plan.height - p.blockSize, p.blockStep) + 1;
 
     // Mirrors the shared arrays of the normalize kernel.
     const int64_t normalizeSpan = imageTile + p.blockSize - 1;
@@ -818,13 +831,13 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, const Gpu& gpu) {
     const auto sg = static_cast<int>(gpu.subgroupSize);
     // Candidates a block or more apart share no window rows, so their items hold a single row.
     plan.bmFullRows = p.bmStep < p.blockSize ? bmItemRows : 1;
-    plan.fullCols = windowSide(p.bmRange, p.bmStep, vi.width, p.blockSize);
-    plan.fullRows = windowSide(p.bmRange, p.bmStep, vi.height, p.blockSize);
+    plan.fullCols = windowSide(p.bmRange, p.bmStep, plan.width, p.blockSize);
+    plan.fullRows = windowSide(p.bmRange, p.bmStep, plan.height, p.blockSize);
     // The predictive search is temporal only: spatial plans keep its placeholder layout of a single candidate, which no spatial kernel takes.
     if (p.radius > 0) {
         plan.bmPredictiveRows = p.psStep >= p.blockSize ? 1 : p.groupSize > bmSmallGroup ? bmPredictiveItemRows : bmItemRows;
-        plan.psCols = windowSide(p.psRange, p.psStep, vi.width, p.blockSize);
-        plan.psRows = windowSide(p.psRange, p.psStep, vi.height, p.blockSize);
+        plan.psCols = windowSide(p.psRange, p.psStep, plan.width, p.blockSize);
+        plan.psRows = windowSide(p.psRange, p.psStep, plan.height, p.blockSize);
     }
     // Row-major slots of a lane lie lanes apart (SG, or SG / 2 for a half-lane): lanes / pitch rows down and lanes % pitch columns across, or a row further
     // and pitch - lanes % pitch columns back, the nearer at the squared distance laneSpacing. Diagonal neighbours there would have correlated distances (see
@@ -850,8 +863,8 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, const Gpu& gpu) {
     // The search centers of a frame mostly lie a step or so apart, their windows nearly the same: where their bounding box fits a window one step larger, it is
     // searched as a single window, unless the larger layout takes more slots.
     if (p.radius > 0) {
-        const int unionCols = std::min(plan.psCols + 1, (vi.width - p.blockSize) / p.psStep + 1);
-        const int unionRows = std::min(plan.psRows + 1, (vi.height - p.blockSize) / p.psStep + 1);
+        const int unionCols = std::min(plan.psCols + 1, (plan.width - p.blockSize) / p.psStep + 1);
+        const int unionRows = std::min(plan.psRows + 1, (plan.height - p.blockSize) / p.psStep + 1);
         plan.psUnion = p.psNum > 1 && exactCandidatesOf(unionCols, unionRows) <= exactCandidatesOf(plan.psCols, plan.psRows);
         if (plan.psUnion) {
             plan.psCols = unionCols;
@@ -965,7 +978,7 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, const Gpu& gpu) {
     // Tiles of filterTileRefs x filterTileRefs reference blocks share an accumulation tile covering their search windows. It pays off only when far more
     // estimates land in the tile than its flush writes back, and not when it leaves an SM few workgroups where more would run without it. Basic groups of half
     // precision, which take half the shared memory and keep their registers next to a tile, already gain from half as many estimates (measured).
-    plan.searchMargin = std::min(p.bmRange / p.bmStep * p.bmStep, std::max(vi.width, vi.height));
+    plan.searchMargin = std::min(p.bmRange / p.bmStep * p.bmStep, std::max(plan.width, plan.height));
     const auto tileSpanOf = [&](int margin) { return (filterTileRefs - 1) * p.blockStep + p.blockSize + margin * 2; };
     const auto tileBytesOf = [&](int margin) { return int64_t{tileSpanOf(margin)} * tileSpanOf(margin) * static_cast<int64_t>(sizeof(float)); };
     const int span = tileSpanOf(plan.searchMargin);
@@ -1070,6 +1083,9 @@ std::string buildPreamble(const Params& p, const Plan& plan, const Gpu& gpu) {
         {"ACC_PLANES", std::to_string(accPlanes)},
         {"ACTIVE_PLANES", activePlanes},
         {"ACTIVE_MASK", std::to_string(p.activeMask)},
+        {"OPP", plan.opp ? "1" : "0"},
+        {"REDUCE_W", std::to_string(plan.reduceW)},
+        {"REDUCE_H", std::to_string(plan.reduceH)},
         {"STORE_T", plan.fp16Input ? "float16_t" : "float"},
         {"T", fp16Math ? "f16vec2" : "vec2"},
         {"S", fp16Math ? "float16_t" : "float"},
@@ -1224,6 +1240,7 @@ std::string filterSource(const Params& p, const std::string& preamble, bool scal
 // Push constant blocks, laid out as declared by the kernels in shaders.h.
 struct ConvertPush {
     uint32_t srcStride{};
+    uint32_t lumaStride{};
     uint32_t frame{};
     uint32_t planes{};
 };
@@ -1252,7 +1269,7 @@ struct NormalizePush {
 template <typename T>
 concept PushConstants = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T> && sizeof(T) <= 128;
 
-static_assert(PushConstants<ConvertPush> && sizeof(ConvertPush) == 12);
+static_assert(PushConstants<ConvertPush> && sizeof(ConvertPush) == 16);
 static_assert(PushConstants<BlockMatchPush> && sizeof(BlockMatchPush) == 20);
 static_assert(PushConstants<FilterPush> && sizeof(FilterPush) == 20);
 static_assert(PushConstants<NormalizePush> && sizeof(NormalizePush) == 8);
@@ -1508,10 +1525,7 @@ public:
 
     VkCommandBuffer commandBuffer() const noexcept { return vkapi_->gpuExecCommandBuffer(context_); }
     void reads(const VSFrame* frame) const noexcept { vkapi_->gpuExecReadsFrame(context_, frame); }
-    void writes(VSFrame* frame, int planes) const noexcept {
-        for (int plane = 0; plane < planes; ++plane)
-            vkapi_->gpuExecWritesPlane(context_, frame, plane);
-    }
+    void writes(VSFrame* frame, int plane) const noexcept { vkapi_->gpuExecWritesPlane(context_, frame, plane); }
 
     // Hands a per-submission buffer to the context, which destroys it once the submission completes.
     VkBuffer retain(GpuBuffer&& buffer) const noexcept {
@@ -1702,14 +1716,16 @@ PlaneBuffers framePlanes(const Gpu& gpu, const VSFrame* frame, int planes) {
         VSVulkanPlaneInfo info{};
         if (gpu.vkapi->getGPUPlane(frame, plane, &info))
             fail("the frame is not GPU resident");
+        if (info.bufferSize > static_cast<VkDeviceSize>(gpu.maxStorageRange))
+            fail("a frame plane of " + std::to_string(info.bufferSize) + " bytes exceeds the device's storage buffer range");
         buffers[plane] = info.buffer;
     }
     return buffers;
 }
 
-// The convert and normalize kernels address every plane with the stride of plane 0, which all planes of a Gray or RGB frame share.
-uint32_t elementStride(const VSAPI& vsapi, const VSFrame* frame) {
-    return static_cast<uint32_t>(vsapi.getStride(frame, 0) / vsapi.getVideoFrameFormat(frame)->bytesPerSample);
+// VapourSynth lays out planes of one size with one stride, which the convert and normalize kernels take for every plane of a stage they do not reduce.
+uint32_t elementStride(const VSAPI& vsapi, const VSFrame* frame, int plane) {
+    return static_cast<uint32_t>(vsapi.getStride(frame, plane) / vsapi.getVideoFrameFormat(frame)->bytesPerSample);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1748,6 +1764,46 @@ std::vector<BindingLayout> filterLayout(const Params& p, const Plan& plan) {
     return layout;
 }
 
+// The kernel names of a stage, as profiles and GPU captures show them.
+struct KernelNames {
+    const char* convert{};
+    const char* blockMatch{};
+    const char* filter{};
+    const char* normalize{};
+};
+
+constexpr KernelNames kernelNames{"BM3D convert", "BM3D blockMatch", "BM3D filter", "BM3D normalize"};
+constexpr KernelNames chromaKernelNames{"BM3D chromaConvert", "BM3D chromaBlockMatch", "BM3D chromaFilter", "BM3D chromaNormalize"};
+
+// The planes filtered at one size with the groups of one block matching (see StagePlanes), by kernels of their own.
+struct Stage {
+    StagePlanes planes{};
+    Params params; // activeMask holds the planes the stage filters
+    Plan plan;
+    Kernel convert;
+    Kernel blockMatch;
+    Kernel filter;
+    Kernel normalize;
+};
+
+// Sub-sampled YUV input takes a luma and a chroma stage, each where it has planes to filter; other input a single stage.
+std::vector<Stage> makeStages(const Params& p, const VSVideoInfo& vi, const Gpu& gpu) {
+    std::vector<Stage> stages;
+    const auto add = [&](StagePlanes planes, uint32_t mask) {
+        Params stageParams = p;
+        stageParams.activeMask &= mask;
+        if (stageParams.activeMask != 0)
+            stages.push_back({.planes = planes, .params = stageParams, .plan = makePlan(stageParams, vi, planes, gpu)});
+    };
+    if (vi.format.colorFamily == cfYUV && (vi.format.subSamplingW > 0 || vi.format.subSamplingH > 0)) {
+        add(StagePlanes::luma, 1);
+        add(StagePlanes::chroma, 6);
+    } else {
+        add(StagePlanes::all, 7);
+    }
+    return stages;
+}
+
 // One reference frame's block matching and filtering, over window frames [firstFrame, firstFrame + numFrames) of which the reference frame is the cur-th;
 // estimates land in frames from activeLo on only.
 struct Step {
@@ -1774,7 +1830,14 @@ class Filter {
 public:
     Filter(NodePtr node, NodePtr refNode, const Params& params, const Gpu& gpu, VSCore* core, const VSAPI& vsapi)
         : vsapi_{&vsapi}, node_{std::move(node)}, refNode_{std::move(refNode)}, vi_{*vsapi.getVideoInfo(node_.get())}, params_{params}, gpu_{gpu},
-          plan_{makePlan(params_, vi_, gpu_)}, timer_{profilingRequested() ? std::make_unique<KernelTimer>(gpu_) : nullptr}, pool_{createPool(core)} {
+          stages_{makeStages(params_, vi_, gpu_)}, timer_{profilingRequested() ? std::make_unique<KernelTimer>(gpu_) : nullptr}, pool_{createPool(core)} {
+        // A chroma stage binds the full-size luma plane, which outgrows its working buffers; VapourSynth pads its rows to a host-dependent alignment.
+        if (stages_.back().planes == StagePlanes::chroma) {
+            const FramePtr probe{vsapi.newVideoFrame(&vi_.format, vi_.width, 1 << vi_.format.subSamplingH, nullptr, core), {&vsapi}};
+            const int64_t lumaBytes = vsapi.getStride(probe.get(), 0) * vi_.height;
+            if (lumaBytes > gpu_.maxStorageRange)
+                fail("a frame plane of " + std::to_string(lumaBytes) + " bytes exceeds the device's storage buffer range");
+        }
         // Working buffers come before the kernels, so that sizes past the device's limits fail without compiling them.
         if (temporal())
             persistent_ = createWorkBuffers([&](int64_t bytes) { return persistentBuffers_.emplace_back(createBuffer(gpu_, core, bytes)).buffer; });
@@ -1787,29 +1850,35 @@ public:
         // neither occurs (AMDVLK marks float operations nnan). Half precision input keeps its subnormal samples through the loads and stores even where the
         // math is single precision.
         std::vector<FloatMode> modes{{modeSignedZeroInfNanPreserve, capabilitySignedZeroInfNanPreserve, 32}};
-        if (plan_.fp16Input) {
+        if (stages_.front().plan.fp16Input) {
             for (const uint32_t width : gpu_.fp16DenormPreserve)
                 modes.push_back({modeDenormPreserve, capabilityDenormPreserve, width});
             for (const uint32_t width : gpu_.fp16RoundingRTE)
                 modes.push_back({modeRoundingModeRTE, capabilityRoundingModeRTE, width});
         }
-        const std::string preamble = buildPreamble(params_, plan_, gpu_);
-        const auto kernelSource = [&preamble](std::string_view kernel) { return preamble + std::string{shader::common} + std::string{kernel}; };
-        const auto planes = static_cast<uint32_t>(plan_.planes);
-        const std::array<BindingLayout, 3> imageLayout{{{bindIn, planes}, {bindOut, planes}, {bindSrcWindow, planes}}};
-        convert_ = createKernel(
-            gpu_, core, {"BM3D convert", kernelSource(shader::convert), std::span{imageLayout}.first(2), sizeof(ConvertPush), false, modes, 0});
-        blockMatch_ = createKernel(
-            gpu_, core, {"BM3D blockMatch", kernelSource(shader::blockMatch), blockMatchLayout, sizeof(BlockMatchPush), true, modes, plan_.bmShared});
-        filter_ = createKernel(gpu_, core,
-                               {"BM3D filter", filterSource(params_, preamble, plan_.zScalar, plan_.globalGroup), filterLayout(params_, plan_),
-                                sizeof(FilterPush), true, modes, plan_.filterShared});
-        normalize_ = createKernel(gpu_, core,
-                                  {"BM3D normalize", kernelSource(shader::normalize), imageLayout, sizeof(NormalizePush), false, modes, plan_.normalizeShared});
-        for (const Kernel* kernel : {&convert_, &blockMatch_, &filter_, &normalize_})
-            if (!kernel->statistics.empty())
-                vsapi.logMessage(mtInformation, kernel->statistics.c_str(), core);
-        if (plan_.pingpong)
+        for (Stage& stage : stages_) {
+            const KernelNames& names = stage.planes == StagePlanes::chroma ? chromaKernelNames : kernelNames;
+            const Plan& plan = stage.plan;
+            const std::string preamble = buildPreamble(stage.params, plan, gpu_);
+            const auto kernelSource = [&preamble](std::string_view kernel) { return preamble + std::string{shader::common} + std::string{kernel}; };
+            const auto planes = static_cast<uint32_t>(plan.planes);
+            const std::array<BindingLayout, 3> imageLayout{{{bindIn, planes}, {bindOut, planes}, {bindSrcWindow, planes}}};
+            stage.convert = createKernel(
+                gpu_, core, {names.convert, kernelSource(shader::convert), std::span{imageLayout}.first(2), sizeof(ConvertPush), false, modes, 0});
+            stage.blockMatch = createKernel(
+                gpu_, core, {names.blockMatch, kernelSource(shader::blockMatch), blockMatchLayout, sizeof(BlockMatchPush), true, modes, plan.bmShared});
+            stage.filter = createKernel(gpu_, core,
+                                        {names.filter, filterSource(stage.params, preamble, plan.zScalar, plan.globalGroup), filterLayout(stage.params, plan),
+                                         sizeof(FilterPush), true, modes, plan.filterShared});
+            stage.normalize = createKernel(
+                gpu_, core, {names.normalize, kernelSource(shader::normalize), imageLayout, sizeof(NormalizePush), false, modes, plan.normalizeShared});
+        }
+        for (const Stage& stage : stages_)
+            for (const Kernel* kernel : {&stage.convert, &stage.blockMatch, &stage.filter, &stage.normalize})
+                if (!kernel->statistics.empty())
+                    vsapi.logMessage(mtInformation, kernel->statistics.c_str(), core);
+        // The cos table depends on the block and group sizes alone, which every stage shares.
+        if (stages_.front().plan.pingpong)
             uploadCosTable(core);
     }
 
@@ -1888,8 +1957,17 @@ private:
         std::vector<FramePtr> ref;
     };
 
-    // The planes of the reference window anything reads, as a mask: plane 0 for block matching and the filtered planes.
-    uint32_t refPlanes() const { return params_.activeMask | 1u; }
+    // The planes of a stage's source window anything reads, as a mask: all of RGB input, whose normalization takes the unfiltered planes from it, else the
+    // filtered planes and plane 0, unless block matching takes the reference window.
+    static uint32_t srcPlanes(const Stage& stage) {
+        return stage.plan.opp ? (1u << stage.plan.planes) - 1 : stage.params.activeMask | (stage.params.wiener ? 0u : 1u);
+    }
+
+    // The planes of a stage's reference window anything reads, as a mask: plane 0 for block matching and the filtered planes.
+    static uint32_t refPlanes(const Stage& stage) { return stage.params.activeMask | 1u; }
+
+    // RGB input writes every plane back from the opponent color space; other input shares its unfiltered planes with the source frame.
+    bool writesPlane(int plane) const { return vi_.format.colorFamily == cfRGB || (params_.activeMask >> plane & 1) != 0; }
 
     PoolPtr createPool(VSCore* core) const {
         std::array<char, errorSize> err{};
@@ -1905,12 +1983,12 @@ private:
     Sources getSources(int n, VSFrameContext* frameCtx) const;
     void uploadCosTable(VSCore* core);
     template <typename Make>
-    WorkBuffers createWorkBuffers(Make buffer) const;
-    void recordConvert(const Recorder& rec, const ExecContext& ctx, const WorkBuffers& work, const Sources& sources, int frame) const;
-    void recordStep(const Recorder& rec, const WorkBuffers& work, const Step& step) const;
-    void recordNormalize(const Recorder& rec, const ExecContext& ctx, const WorkBuffers& work, VSFrame* dst, int frame) const;
-    void zeroAcc(const Recorder& rec, const WorkBuffers& work, int slot) const;
-    OutFramePtr newFrame(const VSFrame* propSrc, VSCore* core) const;
+    std::vector<WorkBuffers> createWorkBuffers(Make buffer) const;
+    void recordConvert(const Recorder& rec, const ExecContext& ctx, std::span<const WorkBuffers> works, const Sources& sources, int frame) const;
+    void recordStep(const Recorder& rec, std::span<const WorkBuffers> works, const Step& step) const;
+    void recordNormalize(const Recorder& rec, const ExecContext& ctx, std::span<const WorkBuffers> works, VSFrame* dst, int frame) const;
+    void zeroAcc(const Recorder& rec, std::span<const WorkBuffers> works, int frame) const;
+    OutFramePtr newFrame(const VSFrame* src, VSCore* core) const;
     bool canContinue(int n) const;
     TemporalCursor restart(int n, bool backward) const;
 
@@ -1925,14 +2003,10 @@ private:
     VSVideoInfo vi_{};
     Params params_;
     Gpu gpu_;
-    Plan plan_;
-    Kernel convert_;
-    Kernel blockMatch_;
-    Kernel filter_;
-    Kernel normalize_;
+    std::vector<Stage> stages_;
     GpuBuffer cosTable_;
     std::vector<GpuBuffer> persistentBuffers_;
-    WorkBuffers persistent_;
+    std::vector<WorkBuffers> persistent_; // per stage
     TemporalCursor cursor_;
     // Frames emitted ahead, each for the pending requests that take it or forget it.
     std::map<int, FramePtr> emitted_;
@@ -1986,90 +2060,144 @@ void Filter::uploadCosTable(VSCore* core) {
     }
 }
 
-// The working buffers for plan_.slots frames, each made by buffer from its size in bytes, which returns its handle.
+// The working buffers of each stage for its plan.slots frames, each made by buffer from its size in bytes, which returns its handle.
 template <typename Make>
-WorkBuffers Filter::createWorkBuffers(Make buffer) const {
-    WorkBuffers work;
-    for (int plane = 0; plane < plan_.planes; ++plane) {
-        work.srcWindow[plane] = buffer(windowBytes(params_, plan_));
-        if (params_.wiener && (refPlanes() >> plane & 1) != 0)
-            work.refWindow[plane] = buffer(windowBytes(params_, plan_));
+std::vector<WorkBuffers> Filter::createWorkBuffers(Make buffer) const {
+    std::vector<WorkBuffers> works;
+    for (const Stage& stage : stages_) {
+        const Plan& plan = stage.plan;
+        WorkBuffers& work = works.emplace_back();
+        for (int plane = 0; plane < plan.planes; ++plane) {
+            if ((srcPlanes(stage) >> plane & 1) != 0)
+                work.srcWindow[plane] = buffer(windowBytes(stage.params, plan));
+            if (params_.wiener && (refPlanes(stage) >> plane & 1) != 0)
+                work.refWindow[plane] = buffer(windowBytes(stage.params, plan));
+        }
+        for (const int plane : plan.activePlanes)
+            work.acc[plane] = buffer(accSlotBytes(plan) * plan.slots);
+        // Planes nothing reads get no window or accumulator: their descriptors take the first plane's that has one, which no kernel touches for them.
+        for (PlaneBuffers* planes : {&work.srcWindow, &work.refWindow, &work.acc}) {
+            const auto first = std::ranges::find_if(*planes, [](VkBuffer b) { return b != VK_NULL_HANDLE; });
+            if (first != planes->end())
+                std::ranges::replace(std::span{*planes}.first(static_cast<size_t>(plan.planes)), VkBuffer{VK_NULL_HANDLE}, VkBuffer{*first});
+        }
+        work.matches = buffer(batchRefs(plan) * stage.params.groupSize * matchBytes(stage.params));
+        work.counts = buffer(batchRefs(plan) * countBytes);
+        if (plan.globalGroup)
+            work.scratch = buffer(plan.groupBytes * plan.filterGroupsX * static_cast<int64_t>(plan.activePlanes.size()));
     }
-    // Reference planes nothing reads take the descriptor of plane 0, which convert does not write for them.
-    for (int plane = 1; plane < plan_.planes; ++plane)
-        if (work.refWindow[plane] == VK_NULL_HANDLE)
-            work.refWindow[plane] = work.refWindow[0];
-    // Planes left unfiltered get no accumulator: their descriptors take that of a filtered plane, which no kernel touches for them.
-    for (const int plane : plan_.activePlanes)
-        work.acc[plane] = buffer(accSlotBytes(plan_) * plan_.slots);
-    for (int plane = 0; plane < plan_.planes; ++plane)
-        if (work.acc[plane] == VK_NULL_HANDLE)
-            work.acc[plane] = work.acc[plan_.activePlanes.front()];
-    work.matches = buffer(batchRefs(plan_) * params_.groupSize * matchBytes(params_));
-    work.counts = buffer(batchRefs(plan_) * countBytes);
-    if (plan_.globalGroup)
-        work.scratch = buffer(plan_.groupBytes * plan_.filterGroupsX * static_cast<int64_t>(plan_.activePlanes.size()));
-    return work;
+    return works;
 }
 
-// Converts source frame `frame` into its window slot.
-void Filter::recordConvert(const Recorder& rec, const ExecContext& ctx, const WorkBuffers& work, const Sources& sources, int frame) const {
-    const auto convertOne = [&](const VSFrame* src, const PlaneBuffers& window, uint32_t planes) {
+// Converts source frame `frame` into its window slots of each stage.
+void Filter::recordConvert(const Recorder& rec, const ExecContext& ctx, std::span<const WorkBuffers> works, const Sources& sources, int frame) const {
+    const auto convert = [&](const VSFrame* src, bool ref) {
         ctx.reads(src);
-        const std::array bindings{bindBuffers(bindIn, framePlanes(gpu_, src, plan_.planes), plan_.planes), bindBuffers(bindOut, window, plan_.planes)};
-        const ConvertPush push{.srcStride = elementStride(*vsapi_, src), .frame = static_cast<uint32_t>(frame), .planes = planes};
-        rec.dispatch(convert_, bindings, push, {divCeil(plan_.width, imageTile), divCeil(plan_.height, imageTile)});
+        for (size_t s = 0; s < stages_.size(); ++s) {
+            const Stage& stage = stages_[s];
+            const Plan& plan = stage.plan;
+            const PlaneBuffers& window = ref ? works[s].refWindow : works[s].srcWindow;
+            const std::array bindings{bindBuffers(bindIn, framePlanes(gpu_, src, plan.planes), plan.planes), bindBuffers(bindOut, window, plan.planes)};
+            const ConvertPush push{.srcStride = elementStride(*vsapi_, src, plan.planes - 1),
+                                   .lumaStride = elementStride(*vsapi_, src, 0),
+                                   .frame = static_cast<uint32_t>(frame),
+                                   .planes = ref ? refPlanes(stage) : srcPlanes(stage)};
+            rec.dispatch(stage.convert, bindings, push, {divCeil(plan.width, imageTile), divCeil(plan.height, imageTile)});
+        }
     };
-    convertOne(sources.src[frame - sources.lo].get(), work.srcWindow, (1u << plan_.planes) - 1);
+    convert(sources.src[frame - sources.lo].get(), false);
     if (params_.wiener)
-        convertOne(sources.ref[frame - sources.lo].get(), work.refWindow, refPlanes());
+        convert(sources.ref[frame - sources.lo].get(), true);
 }
 
-void Filter::recordStep(const Recorder& rec, const WorkBuffers& work, const Step& step) const {
-    const PlaneBuffers& matchWindow = params_.wiener ? work.refWindow : work.srcWindow;
-    const std::array bmBindings{bindBuffers(bindWindow, matchWindow[0]), bindBuffers(bindMatches, work.matches), bindBuffers(bindCounts, work.counts)};
+void Filter::recordStep(const Recorder& rec, std::span<const WorkBuffers> works, const Step& step) const {
+    std::vector<std::array<DescriptorWrite, 3>> bmBindings;
+    std::vector<std::vector<DescriptorWrite>> bindings;
+    int batches = 0;
+    for (size_t s = 0; s < stages_.size(); ++s) {
+        const Stage& stage = stages_[s];
+        const WorkBuffers& work = works[s];
+        const PlaneBuffers& matchWindow = params_.wiener ? work.refWindow : work.srcWindow;
+        bmBindings.push_back({bindBuffers(bindWindow, matchWindow[0]), bindBuffers(bindMatches, work.matches), bindBuffers(bindCounts, work.counts)});
+        bindings.push_back(filterBindings(stage.params, stage.plan, work, cosTable_.buffer));
+        batches = std::max(batches, divCeil(stage.plan.refRows, stage.plan.batchRows));
+    }
 
-    const std::vector<DescriptorWrite> bindings = filterBindings(params_, plan_, work, cosTable_.buffer);
-
-    for (int row0 = 0; row0 < plan_.refRows; row0 += plan_.batchRows) {
-        const int rows = std::min(plan_.batchRows, plan_.refRows - row0);
-        const int refCount = rows * plan_.refCols;
-        const BlockMatchPush bmPush{.firstFrame = static_cast<uint32_t>(step.firstFrame),
-                                    .numFrames = static_cast<uint32_t>(step.numFrames),
-                                    .cur = static_cast<uint32_t>(step.cur),
-                                    .refBase = static_cast<uint32_t>(row0 * plan_.refCols),
-                                    .refCount = static_cast<uint32_t>(refCount)};
-        rec.dispatch(blockMatch_, bmBindings, bmPush, {std::min(divCeil(refCount, plan_.bmSubgroups), gpu_.maxGroupCountX)});
-        rec.barrier();
-
-        const FilterPush push{.firstFrame = static_cast<uint32_t>(step.firstFrame),
-                              .activeLo = static_cast<uint32_t>(step.activeLo),
-                              .cur = static_cast<uint32_t>(step.cur),
-                              .refRow0 = static_cast<uint32_t>(row0),
-                              .refRows = static_cast<uint32_t>(rows)};
-        const auto groups = static_cast<int>(std::min<int64_t>(plan_.filterGroupsX, batchTiles(plan_, rows)));
-        rec.dispatch(filter_, bindings, push, {groups, static_cast<int>(plan_.activePlanes.size())});
-        rec.barrier();
+    // Each batch records a kernel of every stage that has rows left in it before the barrier, so that the stages overlap.
+    for (int batch = 0; batch < batches; ++batch) {
+        const auto record = [&](auto dispatch) {
+            for (size_t s = 0; s < stages_.size(); ++s) {
+                const Plan& plan = stages_[s].plan;
+                if (const int row0 = batch * plan.batchRows; row0 < plan.refRows)
+                    dispatch(s, plan, row0, std::min(plan.batchRows, plan.refRows - row0));
+            }
+            rec.barrier();
+        };
+        record([&](size_t s, const Plan& plan, int row0, int rows) {
+            const int refCount = rows * plan.refCols;
+            const BlockMatchPush push{.firstFrame = static_cast<uint32_t>(step.firstFrame),
+                                      .numFrames = static_cast<uint32_t>(step.numFrames),
+                                      .cur = static_cast<uint32_t>(step.cur),
+                                      .refBase = static_cast<uint32_t>(row0 * plan.refCols),
+                                      .refCount = static_cast<uint32_t>(refCount)};
+            rec.dispatch(stages_[s].blockMatch, bmBindings[s], push, {std::min(divCeil(refCount, plan.bmSubgroups), gpu_.maxGroupCountX)});
+        });
+        record([&](size_t s, const Plan& plan, int row0, int rows) {
+            const FilterPush push{.firstFrame = static_cast<uint32_t>(step.firstFrame),
+                                  .activeLo = static_cast<uint32_t>(step.activeLo),
+                                  .cur = static_cast<uint32_t>(step.cur),
+                                  .refRow0 = static_cast<uint32_t>(row0),
+                                  .refRows = static_cast<uint32_t>(rows)};
+            const auto groups = static_cast<int>(std::min<int64_t>(plan.filterGroupsX, batchTiles(plan, rows)));
+            rec.dispatch(stages_[s].filter, bindings[s], push, {groups, static_cast<int>(plan.activePlanes.size())});
+        });
     }
 }
 
-// Writes the estimate of `frame`, held in its accumulator slot, to dst; planes not filtered are taken from its window slot.
-void Filter::recordNormalize(const Recorder& rec, const ExecContext& ctx, const WorkBuffers& work, VSFrame* dst, int frame) const {
-    ctx.writes(dst, plan_.planes);
-    const std::array bindings{bindBuffers(bindIn, work.acc, plan_.planes), bindBuffers(bindOut, framePlanes(gpu_, dst, plan_.planes), plan_.planes),
-                              bindBuffers(bindSrcWindow, work.srcWindow, plan_.planes)};
-    const NormalizePush push{.dstStride = elementStride(*vsapi_, dst), .frame = static_cast<uint32_t>(frame)};
-    rec.dispatch(normalize_, bindings, push, {divCeil(plan_.width, imageTile), divCeil(plan_.height, imageTile)});
+// Writes the estimate of `frame`, held in its accumulator slots, to the planes of dst the filter writes; those of RGB input left unfiltered are taken from its
+// window slot.
+void Filter::recordNormalize(const Recorder& rec, const ExecContext& ctx, std::span<const WorkBuffers> works, VSFrame* dst, int frame) const {
+    for (int plane = 0; plane < vi_.format.numPlanes; ++plane)
+        if (writesPlane(plane))
+            ctx.writes(dst, plane);
+    for (size_t s = 0; s < stages_.size(); ++s) {
+        const Stage& stage = stages_[s];
+        const Plan& plan = stage.plan;
+        // Planes the stage does not write take the descriptor of one it writes.
+        PlaneBuffers out = framePlanes(gpu_, dst, plan.planes);
+        for (int plane = 0; plane < plan.planes; ++plane)
+            if (!plan.opp && (stage.params.activeMask >> plane & 1) == 0)
+                out[plane] = out[plan.activePlanes.front()];
+        const std::array bindings{bindBuffers(bindIn, works[s].acc, plan.planes), bindBuffers(bindOut, out, plan.planes),
+                                  bindBuffers(bindSrcWindow, works[s].srcWindow, plan.planes)};
+        const NormalizePush push{.dstStride = elementStride(*vsapi_, dst, plan.planes - 1), .frame = static_cast<uint32_t>(frame)};
+        rec.dispatch(stage.normalize, bindings, push, {divCeil(plan.width, imageTile), divCeil(plan.height, imageTile)});
+    }
 }
 
-// Clears an accumulator slot of the filtered planes.
-void Filter::zeroAcc(const Recorder& rec, const WorkBuffers& work, int slot) const {
-    for (const int plane : plan_.activePlanes)
-        rec.zero(work.acc[plane], accSlotBytes(plan_) * slot, accSlotBytes(plan_));
+// Clears the accumulator slots of `frame`, of the filtered planes.
+void Filter::zeroAcc(const Recorder& rec, std::span<const WorkBuffers> works, int frame) const {
+    for (size_t s = 0; s < stages_.size(); ++s) {
+        const Plan& plan = stages_[s].plan;
+        for (const int plane : plan.activePlanes)
+            rec.zero(works[s].acc[plane], accSlotBytes(plan) * (frame % plan.slots), accSlotBytes(plan));
+    }
 }
 
-OutFramePtr Filter::newFrame(const VSFrame* propSrc, VSCore* core) const {
-    return OutFramePtr{gpu_.vkapi->newGPUVideoFrame(&vi_.format, vi_.width, vi_.height, propSrc, core), {vsapi_}};
+// A new frame taking its properties from src, with which it shares the planes the filter does not write.
+OutFramePtr Filter::newFrame(const VSFrame* src, VSCore* core) const {
+    std::array<const VSFrame*, maxPlanes> planeSrc{};
+    bool shares = false;
+    for (int plane = 0; plane < vi_.format.numPlanes; ++plane) {
+        if (!writesPlane(plane)) {
+            planeSrc[plane] = src;
+            shares = true;
+        }
+    }
+    if (!shares)
+        return OutFramePtr{gpu_.vkapi->newGPUVideoFrame(&vi_.format, vi_.width, vi_.height, src, core), {vsapi_}};
+    constexpr std::array<int, maxPlanes> planes{0, 1, 2};
+    return OutFramePtr{vsapi_->newVideoFrame2(&vi_.format, vi_.width, vi_.height, planeSrc.data(), planes.data(), src, core), {vsapi_}};
 }
 
 OutFramePtr Filter::spatialFrame(int n, VSFrameContext* frameCtx, VSCore* core) const {
@@ -2077,9 +2205,9 @@ OutFramePtr Filter::spatialFrame(int n, VSFrameContext* frameCtx, VSCore* core) 
     OutFramePtr dst = newFrame(sources.src[0].get(), core);
 
     ExecContext ctx{*gpu_.vkapi, pool_.get()};
-    const WorkBuffers work = createWorkBuffers([&](int64_t bytes) { return ctx.retain(createBuffer(gpu_, core, bytes)); });
+    const std::vector<WorkBuffers> work = createWorkBuffers([&](int64_t bytes) { return ctx.retain(createBuffer(gpu_, core, bytes)); });
     const Recorder rec{gpu_, ctx.commandBuffer(), timer_.get()};
-    zeroAcc(rec, work, 0);
+    zeroAcc(rec, work, n);
     recordConvert(rec, ctx, work, sources, n);
     rec.barrier();
     recordStep(rec, work, {});
@@ -2148,7 +2276,7 @@ FramePtr Filter::temporalFrame(int n, VSFrameContext* frameCtx, VSCore* core) {
             // them comes in. The fills go ahead of the converts: one timed right after a dispatch can measure a negative time.
             for (int f = cursor.nextConvert; dir * f <= dir * newest; f += dir)
                 if (dir * f >= dir * cursor.nextRetire)
-                    zeroAcc(rec, persistent_, f % plan_.slots);
+                    zeroAcc(rec, persistent_, f);
             for (; dir * cursor.nextConvert <= dir * newest; cursor.nextConvert += dir)
                 recordConvert(rec, ctx, persistent_, sources, cursor.nextConvert);
             rec.barrier();
@@ -2234,8 +2362,8 @@ void VS_CC filterFree(void* instanceData, VSCore* core, const VSAPI* vsapi) noex
 void checkClip(const VSVideoInfo& vi, std::string_view name) {
     if (!vsh::isConstantVideoFormat(&vi))
         fail(std::string{name} + " must have a constant format and dimensions");
-    if ((vi.format.colorFamily != cfGray && vi.format.colorFamily != cfRGB) || vi.format.sampleType != stFloat)
-        fail(std::string{name} + " must be Gray or RGB of 16/32-bit float");
+    if ((vi.format.colorFamily != cfGray && vi.format.colorFamily != cfRGB && vi.format.colorFamily != cfYUV) || vi.format.sampleType != stFloat)
+        fail(std::string{name} + " must be Gray, RGB or YUV of 16/32-bit float");
     if (vi.width > maxDimension || vi.height > maxDimension)
         fail(std::string{name} + " must not exceed " + std::to_string(maxDimension) + " in width or height");
 }

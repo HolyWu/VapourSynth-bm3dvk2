@@ -35,7 +35,9 @@ uint accDen(uint frame, ivec2 p) { return accNum(frame, p) + PLANE_SIZE; }
 ivec2 refPosition(uint row, uint col) { return min(ivec2(col, row) * BLOCK_STEP, ivec2(WIDTH, HEIGHT) - BLOCK); }
 )glsl";
 
-// RGB -> OPP (or a plain copy for Gray) from frame planes into one slot of a window, of the planes in pc.planes (always plane 0).
+// RGB -> OPP (else a plain copy) from frame planes into one slot of a window, of the planes in pc.planes (RGB: always plane 0). A chroma stage's plane 0 is the
+// luma plane box-averaged to the chroma planes' size. OPP and the average are computed in single precision even for half precision input: half precision math
+// lost 1-4.5 dB against the CPU (RGBH) and put a quarter of 4:2:0 averages an ulp off, at the same speed (measured).
 inline constexpr std::string_view convert = R"glsl(
 layout(local_size_x = IMAGE_TILE, local_size_y = IMAGE_TILE) in;
 
@@ -44,6 +46,7 @@ layout(set = 0, binding = 1, std430) writeonly buffer Dst { STORE_T data[]; } ds
 
 layout(push_constant) uniform Push {
     uint srcStride;
+    uint lumaStride;
     uint frame;
     uint planes;
 } pc;
@@ -55,7 +58,7 @@ void main() {
 
     const uint s = p.y * pc.srcStride + p.x;
     const uint d = winIndex(pc.frame, ivec2(p));
-#if PLANES == 3
+#if OPP
     const float r = float(src[0].data[s]);
     const float g = float(src[1].data[s]);
     const float b = float(src[2].data[s]);
@@ -65,14 +68,27 @@ void main() {
     if ((pc.planes & 4u) != 0u)
         dst[2].data[d] = STORE_T((r - g * 2.0 + b) * 0.25);
 #else
-    dst[0].data[d] = src[0].data[s];
+    if ((pc.planes & 1u) != 0u) {
+#if REDUCE_W + REDUCE_H > 0
+        float sum = 0.0;
+        [[unroll]] for (uint y = 0; y < 1u << REDUCE_H; ++y)
+            [[unroll]] for (uint x = 0; x < 1u << REDUCE_W; ++x)
+                sum += float(src[0].data[((p.y << REDUCE_H) + y) * pc.lumaStride + (p.x << REDUCE_W) + x]);
+        dst[0].data[d] = STORE_T(sum * (1.0 / float(1u << (REDUCE_W + REDUCE_H))));
+#else
+        dst[0].data[d] = src[0].data[s];
+#endif
+    }
+    [[unroll]] for (uint plane = 1; plane < PLANES; ++plane)
+        if ((pc.planes >> plane & 1u) != 0u)
+            dst[plane].data[d] = src[plane].data[s];
 #endif
 }
 )glsl";
 
 // Accumulated numerator / denominator -> output frame planes (OPP -> RGB for RGB). The denominator is accumulated per block at its top-left position; the
-// denominator of a pixel is the sum over the BLOCK x BLOCK positions whose blocks cover it, computed separably from a shared tile. Planes left unfiltered
-// (outside ACTIVE_MASK) are taken from the source window.
+// denominator of a pixel is the sum over the BLOCK x BLOCK positions whose blocks cover it, computed separably from a shared tile. RGB planes left unfiltered
+// (outside ACTIVE_MASK) are taken from the source window; other input writes the filtered planes only.
 inline constexpr std::string_view normalize = R"glsl(
 layout(local_size_x = IMAGE_TILE, local_size_y = IMAGE_TILE) in;
 
@@ -125,7 +141,7 @@ float estimate(uint plane, ivec2 p) {
 void main() {
     const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     const uint d = uint(p.y) * pc.dstStride + uint(p.x);
-#if PLANES == 3
+#if OPP
     const float y = estimate(0, p);
     const float u = estimate(1, p);
     const float v = estimate(2, p);
@@ -135,9 +151,12 @@ void main() {
         dst[2].data[d] = STORE_T(y - u + v * (2.0 / 3.0));
     }
 #else
-    const float y = estimate(0, p);
-    if (p.x < WIDTH && p.y < HEIGHT)
-        dst[0].data[d] = STORE_T(y);
+    const uint activePlanes[] = uint[](ACTIVE_PLANES);
+    [[unroll]] for (uint i = 0; i < activePlanes.length(); ++i) {
+        const float v = estimate(activePlanes[i], p);
+        if (p.x < WIDTH && p.y < HEIGHT)
+            dst[activePlanes[i]].data[d] = STORE_T(v);
+    }
 #endif
 }
 )glsl";
