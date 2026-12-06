@@ -8,10 +8,6 @@ project('bm3dvk2', 'cpp',
 
 py = import('python').find_installation(pure: false)
 
-incdir = include_directories(
-    run_command(py, '-c', 'import vapoursynth as vs; print(vs.get_include())', check: true).stdout().strip(),
-)
-
 version = meson.project_version().split('.')
 
 add_project_arguments(
@@ -19,6 +15,7 @@ add_project_arguments(
     '-DBM3DVK_VERSION_MINOR=@0@'.format(version.get(1, '0').to_int()),
     '-D_CRT_SECURE_NO_WARNINGS',
     '-DVS_USE_API_43',
+    '-I' + run_command(py, '-c', 'import vapoursynth as vs; print(vs.get_include())', check: true).stdout().strip(),
     language: 'cpp',
 )
 
@@ -26,7 +23,6 @@ shared_module('bm3dvk2',
     files('src/bm3dvk.cpp'),
     dependencies: dependency('vulkan-headers'),
     gnu_symbol_visibility: 'hidden',
-    include_directories: incdir,
     install: true,
     install_dir: py.get_install_dir() / 'vapoursynth/plugins',
     name_prefix: '',
