@@ -20,6 +20,8 @@ add_project_arguments(
     '-DBM3DVK_VERSION_MINOR=@0@'.format(version.get(1, '0').to_int()),
     '-D_CRT_SECURE_NO_WARNINGS',
     '-DVS_USE_API_43',
+    '-fno-math-errno',
+    '-fno-trapping-math',
     '-I' + run_command(py, '-c', 'import vapoursynth as vs; print(vs.get_include())', check: true).stdout().strip(),
     language: 'cpp',
 )
