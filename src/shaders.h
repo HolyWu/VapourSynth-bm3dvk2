@@ -832,10 +832,9 @@ bool selectCached(uint first, uint nc, uint k, bool full, uint nr, out uint n) {
 #endif
 
 // Selects the k smallest (distance, position) pairs of listD/K[0, na) and the candidates [base, base + nc) held in candD from CAND_AT(base, 0) on into listD/K,
-// ascending.
-// Distances of INF are never selected. Each lane caches the two smallest elements it owns (lane, lane + SG, ...); a lane that wins a round promotes its
-// runner-up, and only once that is used up does the whole subgroup rescan the lane's elements to refill its minimum. A predictive search stops early once its
-// next match could no longer enter the nr entries of the rest set (see mergeRest). A single chunk tries selectCached first.
+// ascending. Distances of INF are never selected. Each lane caches the two smallest elements it owns (lane, lane + SG, ...); a lane that wins a round promotes
+// its runner-up, and only once that is used up does the whole subgroup rescan the lane's elements to refill its minimum. A predictive search stops early once
+// its next match could no longer enter the nr entries of the rest set (see mergeRest). A single chunk tries selectCached first.
 uint mergeCandidates(uint na, uint nc, uint k, uint base, bool full, uint nr) {
 #if SINGLE_CHUNK && GROUP * 2 <= SG
     uint selected;

@@ -839,8 +839,8 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
         plan.psCols = windowSide(p.psRange, p.psStep, plan.width, p.blockSize);
         plan.psRows = windowSide(p.psRange, p.psStep, plan.height, p.blockSize);
     }
-    // Row-major slots of a lane lie lanes apart (SG, or SG / 2 for a half-lane): lanes / pitch rows down and lanes % pitch columns across, or a row further
-    // and pitch - lanes % pitch columns back, the nearer at the squared distance laneSpacing. Diagonal neighbours there would have correlated distances (see
+    // Row-major slots of a lane lie lanes apart (SG, or SG / 2 for a half-lane): lanes / pitch rows down and lanes % pitch columns across, or a row further and
+    // pitch - lanes % pitch columns back, the nearer at the squared distance laneSpacing. Diagonal neighbours there would have correlated distances (see
     // blockMatch).
     const auto laneSpacing = [](int64_t pitch, int64_t lanes) {
         const int64_t down = lanes / pitch;
@@ -2252,9 +2252,9 @@ FramePtr Filter::temporalFrame(int n, VSFrameContext* frameCtx, VSCore* core) {
     ExecContext ctx{*gpu_.vkapi, pool_.get()};
     const Recorder rec{gpu_, ctx.commandBuffer(), timer_.get()};
     rec.barrier();
-    // The cursor is committed only once the submission is made, so a failure leaves a restart for the next call. A request for one of the radius * 2 + 1
-    // frames before the one a forward cursor served last steps back, the strides a backward cursor continues over; the second such step in a row restarts
-    // backward, as a previewer stepping or paging back requests.
+    // The cursor is committed only once the submission is made, so a failure leaves a restart for the next call. A request for one of the radius * 2 + 1 frames
+    // before the one a forward cursor served last steps back, the strides a backward cursor continues over; the second such step in a row restarts backward, as
+    // a previewer stepping or paging back requests.
     const int behind = cursor_.nextRetire - 1 - n;
     const bool stepBack = cursor_.valid && !cursor_.backward && behind >= 1 && behind <= radius * 2 + 1;
     TemporalCursor cursor = canContinue(n) ? cursor_ : restart(n, stepBack && cursor_.steppedBack);
@@ -2271,9 +2271,9 @@ FramePtr Filter::temporalFrame(int n, VSFrameContext* frameCtx, VSCore* core) {
             cursor.nextRef += dir;
             const auto [firstFrame, lastFrame] = frameSpan(m, radius);
             const int newest = cursor.backward ? firstFrame : lastFrame;
-            // A slot is cleared as its frame comes in rather than as the frame before it retires: a restart brings in frames before its first complete one
-            // in the cursor's direction, which are never normalized (backward, they take estimates), so their slots stay uncleared until the next frame in
-            // them comes in. The fills go ahead of the converts: one timed right after a dispatch can measure a negative time.
+            // A slot is cleared as its frame comes in rather than as the frame before it retires: a restart brings in frames before its first complete one in
+            // the cursor's direction, which are never normalized (backward, they take estimates), so their slots stay uncleared until the next frame in them
+            // comes in. The fills go ahead of the converts: one timed right after a dispatch can measure a negative time.
             for (int f = cursor.nextConvert; dir * f <= dir * newest; f += dir)
                 if (dir * f >= dir * cursor.nextRetire)
                     zeroAcc(rec, persistent_, f);
@@ -2286,9 +2286,8 @@ FramePtr Filter::temporalFrame(int n, VSFrameContext* frameCtx, VSCore* core) {
                                           .activeLo = cursor.backward ? firstFrame : std::max(firstFrame, cursor.nextRetire)});
         }
 
-        // A frame no request waits for, or one already emitted ahead for its requests, is retired without a normalization. Once the last reference frame is
-        // in, the frames past n stay complete in the ring for their own requests. Backward, the bound is capped past the last frame to avoid overflow near
-        // INT_MAX.
+        // A frame no request waits for, or one already emitted ahead for its requests, is retired without a normalization. Once the last reference frame is in,
+        // the frames past n stay complete in the ring for their own requests. Backward, the bound is capped past the last frame to avoid overflow near INT_MAX.
         const int retireEnd = dir * m >= dir * lastRef ? n : cursor.backward ? m + std::min(radius, last + 1 - m) : m - radius;
         for (; dir * cursor.nextRetire <= dir * retireEnd; cursor.nextRetire += dir) {
             const int f = cursor.nextRetire;
