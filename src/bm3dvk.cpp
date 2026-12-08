@@ -70,9 +70,7 @@ constexpr int bmSmallGroup = 8;
 constexpr int bmItemRowsMax = 6;
 constexpr int bmItemColsMax = 4;
 constexpr int bmItemCandidatesMax = 12;
-// Most rows per item of a predictive search in a single chunk, with the reference block in registers and in shared memory: more rows than that leave too few
-// registers, which the driver makes up for with spills (measured).
-constexpr int bmPredictiveItemRowsMaxInRegs = 5;
+// Most rows per item of a predictive search in a single chunk: more leave too few registers, which the driver makes up for with spills (measured).
 constexpr int bmPredictiveItemRowsMax = 8;
 // Least squared distance between the positions of a lane's slots in a spatial search keyed by slot, which pads its rows for it.
 constexpr int bmSpatialLaneSpacing = 10;
@@ -735,10 +733,11 @@ int64_t matchBytes(const Params& p) {
     return sizeof(uint32_t) * (p.radius > 0 ? 2 : 1);
 }
 
-// A window buffer of a plane per ring slot. Full-search items of several columns read up to (NX_FULL - 1) * BM_STEP samples past the right edge, past the last
-// plane at its last row; only the candidates rejected there take them.
+// A window buffer of a plane per ring slot, padded past the last plane: items read up to (ny - 1) * step rows past the bottom edge, and full-search items of
+// several columns up to (NX_FULL - 1) * BM_STEP samples past the right edge; only the candidates rejected there take them.
 int64_t windowBytes(const Params& p, const Plan& plan) {
-    return (planeElements(plan) * plan.slots + int64_t{plan.bmFullCols - 1} * p.bmStep) * storeBytes(plan);
+    const int64_t rowsPast = std::max((plan.bmFullRows - 1) * p.bmStep, (plan.bmPredictiveRows - 1) * p.psStep);
+    return (planeElements(plan) * plan.slots + rowsPast * plan.width + int64_t{plan.bmFullCols - 1} * p.bmStep) * storeBytes(plan);
 }
 
 // cos(pi * q / (2n)), q in [0, 4n), for each transform size above the codelets: the block size first, then 33..group size.
@@ -940,11 +939,14 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
         }
         std::tie(plan.bmFullRows, plan.bmFullCols) =
             itemShape(plan.fullCols, plan.fullRows, 1, p.bmStep, p.blockSize, sg, bmFullLoadCost, plan.bmCorrelation, bmItemRowsMax, bmItemColsMax);
-        // Most union windows are a single window, which items of more rows fill in one pass of the subgroup.
+        // Most union windows are a single window, which items of more rows fill in one pass of the subgroup. Items of SG / 4 rows or more in item order would
+        // put the slots of a half-lane at most two columns apart, whose correlated distances slow the selection of groups larger than bmSmallGroup by more than
+        // the items save (measured).
+        const int psRowsMax = plan.halfSelect && !plan.psRowMajor && p.groupSize > bmSmallGroup ? std::min(bmPredictiveItemRowsMax, sg / 4 - 1)
+                                                                                                    : bmPredictiveItemRowsMax;
         if (p.radius > 0)
             plan.bmPredictiveRows = itemShape(plan.psCols, plan.psRows, (plan.psUnion ? 1 : p.psNum) * (plan.psPair ? 2 : 1), p.psStep, p.blockSize, sg,
-                                              bmPredictiveLoadCost, plan.bmCorrelation,
-                                              plan.bmRefInRegs ? bmPredictiveItemRowsMaxInRegs : bmPredictiveItemRowsMax, 1).first;
+                                              bmPredictiveLoadCost, plan.bmCorrelation, psRowsMax, 1).first;
     } else {
         // Chunks hold whole items of either search.
         static_assert(bmItemRows % bmPredictiveItemRows == 0 && bmChunkMax % bmItemRows == 0);
@@ -1129,6 +1131,7 @@ std::string buildPreamble(const Params& p, const Plan& plan, const Gpu& gpu) {
         {"SINGLE_CHUNK", plan.bmSingleChunk ? "1" : "0"},
         {"FULL_ROW_MAJOR", plan.fullRowMajor ? "1" : "0"},
         {"PS_ROW_MAJOR", plan.psRowMajor ? "1" : "0"},
+        {"WIN_MASK", std::to_string(std::bit_ceil(static_cast<uint64_t>(windowBytes(p, plan) / storeBytes(plan))) - 1) + "u"},
         {"WG", std::to_string(plan.filterWorkgroup)},
         {"GLOBAL_GROUP", plan.globalGroup ? "1" : "0"},
         {"ACC_TILE", plan.accTile ? "1" : "0"},

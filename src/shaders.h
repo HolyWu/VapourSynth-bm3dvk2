@@ -355,11 +355,24 @@ bool itemPos(uint item, uint ny, uint nx, int step, uint cols, uint items, bool 
     return col < uint(window.z) && row0 < uint(window.w);
 }
 
-bool inWindow(uint w, ivec2 pos, int step) {
-    const ivec4 window = searchWin[sg][WIN_RECORD(w, false)];
-    const ivec2 d = pos - window.xy;
-    return all(greaterThanEqual(d, ivec2(0))) && d.x % step == 0 && d.y % step == 0 && uint(d.x / step) < uint(window.z) && uint(d.y / step) < uint(window.w);
+#if RADIUS > 0
+// Bit k tells whether row k of the predictive search item of ny rows at pos lies in an earlier window of its side.
+uint earlierRows(ivec2 pos, int ny, uint w) {
+    uint rows = 0;
+    for (uint e = FIRST_WINDOW(w); e < w; ++e) {
+        const ivec4 window = searchWin[sg][WIN_RECORD(e, false)];
+        // Offset of the item's last row, past the window's top whenever any row is.
+        const ivec2 d = pos - window.xy + ivec2(0, (ny - 1) * PS_STEP);
+        if (all(greaterThanEqual(d, ivec2(0))) && d.x % PS_STEP == 0 && d.y % PS_STEP == 0 && uint(d.x / PS_STEP) < uint(window.z)) {
+            const int y = d.y / PS_STEP - (ny - 1);
+            rows |= (1u << clamp(window.w - y, 0, ny)) - (1u << clamp(-y, 0, ny));
+        }
+    }
+    return rows;
 }
+#else
+#define earlierRows(pos, ny, w) 0u
+#endif
 
 // A predictive search over the bounding box of its windows (see sideWindows) holds the windows in records 1..psCenters; where they do not fill the box
 // (psNotRect), positions outside all of them are rejected. Bit k tells whether row k of the item of ny rows at pos lies in one of them, the box lying on the
@@ -432,10 +445,12 @@ uint centerRows(ivec2 pos, int ny, uint w) {
 
 // Distances of candidates [base, base + count) into candD, INF for those rejected: outside a clipped window, past the threshold, at the excluded reference
 // position of a full search, or already covered by an earlier window of a predictive search. A lane handles whole items of ROWS x NX candidates, loading each
-// window row once for every candidate it overlaps. At a clipped right edge, an item's columns past the window read up to (NX - 1) * STEP samples past the row
-// (the window buffers are padded for the last one), which only the rejected candidates there take. The threshold tests the sum before the clamp of the
-// correlation form, so that NaN sums of non-finite samples fail it rather than clamp to 0, as do -INF sums of finite samples whose products overflow. Kept
-// distances are capped at FLT_MAX, below the INF of rejected ones: a TH_SSE overflowing to INF keeps infinite distances, as the CPU implementation does.
+// window row once for every candidate it overlaps. At a clipped right or bottom edge, an item's columns and rows past the window read up to (NX - 1) * STEP
+// samples past the row and (ROWS - 1) * STEP rows past the plane (the window buffers are padded for the last one), which only the rejected candidates there
+// take. The item's first index is masked with WIN_MASK, which covers the window buffer, so that the compiler sees its sample indices cannot wrap and folds
+// their offsets into the loads. The threshold tests the sum before the clamp of the correlation form, so that NaN sums of non-finite samples fail it rather
+// than clamp to 0, as do -INF sums of finite samples whose products overflow. Kept distances are capped at FLT_MAX, below the INF of rejected ones: a TH_SSE
+// overflowing to INF keeps infinite distances, as the CPU implementation does.
 #define DEFINE_DISTANCES(NAME, ROWS, NX, STEP, COLS, PITCH, ITEMS, MAX_ROWS, ROW_MAJOR, FULL) \
 void NAME(uint base, uint count, uint offset, ivec2 refPos) { \
     for (uint item = base / ROWS + lane; item < ITEM_END(base, count, ROWS, (MAX_ROWS) * (PITCH), ITEMS); item += SG) { \
@@ -447,24 +462,22 @@ void NAME(uint base, uint count, uint offset, ivec2 refPos) { \
             [[unroll]] for (int x = 0; x < (NX); ++x) \
                 d[k][x] = SUM_ZERO; \
         if (inside) { \
-            const uint itemOffset = ITEM_OFFSET(w, offset, FULL); \
+            const uint itemOffset = (ITEM_OFFSET(w, offset, FULL) + uint(pos.y) * WIDTH + uint(pos.x)) & WIN_MASK; \
             ROW_UNROLL for (int r = 0; r < (ROWS - 1) * (STEP) + BLOCK; ++r) { \
-                const uint row = itemOffset + uint(min(pos.y + r, HEIGHT - 1)) * WIDTH + uint(pos.x); \
+                const uint row = itemOffset + uint(r) * WIDTH; \
                 ADD_ROW(ROWS, NX, STEP) \
             } \
         } \
         const uint rows = uint(searchWin[sg][WIN_RECORD(w, FULL)].w); \
         const uint cols = uint(searchWin[sg][WIN_RECORD(w, FULL)].z); \
-        const uint kept = FULL ? ~0u : centerRows(pos, ROWS, w); \
+        const uint kept = FULL ? ~0u : centerRows(pos, ROWS, w) & ~earlierRows(pos, ROWS, w); \
         [[unroll]] for (int k = 0; k < ROWS; ++k) \
             [[unroll]] for (int x = 0; x < (NX); ++x) { \
                 const ivec2 p = pos + ivec2(x, k) * (STEP); \
                 const float sum = SSD_CORRELATION != 0 ? refEnergy + d[k][x] : d[k][x]; \
                 const float dist = min(SSD_CORRELATION != 0 ? max(sum, 0.0) : sum, FLT_MAX); \
-                bool keep = inside && row0 + k < rows && (x == 0 || col + x < cols) && ((kept >> k) & 1u) != 0u && sum <= TH_SSE && !(FULL && p == refPos) && \
-                            (SSD_CORRELATION == 0 || sum > -INF); \
-                for (uint e = FIRST_WINDOW(w); e < w && keep; ++e) \
-                    keep = !inWindow(e, p, STEP); \
+                const bool keep = inside && row0 + k < rows && (x == 0 || col + x < cols) && ((kept >> k) & 1u) != 0u && sum <= TH_SSE && \
+                                  !(FULL && p == refPos) && (SSD_CORRELATION == 0 || sum > -INF); \
                 if (CAND_STORED(row0, k, MAX_ROWS, col + x, (COLS) % (NX) == 0, COLS)) \
                     candD[sg][CAND_SLOT(ROW_MAJOR, item, k, ROWS, w, row0, col + x, MAX_ROWS, PITCH, base)] = floatBitsToUint(keep ? dist : INF); \
             } \
@@ -594,7 +607,7 @@ void rankedPair(uint k, float lo, uint loI, float hi, uint hiI, out float d, out
 
 // The two smallest (distance, slot) pairs of the lane's slots of the count candidates from candD[first] on (lane, lane + SG, ...), the earlier slot first among
 // equal distances, and the third smallest distance. Skipping INF distances changes no result but the registers the compiler allocates: callers pass a constant
-// skipInf, true for selectCached (an unconditional min costs it up to 40 registers), false for selectSlots (measured faster).
+// skipInf, true for selectCached (an unconditional min costs it up to 40 registers), false for selectSlots, which inserts without branches (measured faster).
 void lowestTwo(uint first, uint count, bool skipInf, uint from, uint stride, out float d0, out uint i0, out float d1, out uint i1, out float d2) {
     d0 = INF;
     d1 = INF;
@@ -603,7 +616,17 @@ void lowestTwo(uint first, uint count, bool skipInf, uint from, uint stride, out
     i1 = 0xFFFFFFFFu;
     for (uint i = from; i < count; i += stride) {
         const float d = uintBitsToFloat(candD[sg][CAND_AT(first, i)]);
-        if (skipInf && d == INF)
+        if (!skipInf) {
+            const bool lt0 = d < d0;
+            const bool lt1 = d < d1;
+            d2 = lt1 ? d1 : min(d2, d);
+            d1 = lt0 ? d0 : lt1 ? d : d1;
+            i1 = lt0 ? i0 : lt1 ? i : i1;
+            d0 = lt0 ? d : d0;
+            i0 = lt0 ? i : i0;
+            continue;
+        }
+        if (d == INF)
             continue;
         if (d < d0) {
             d2 = d1;
@@ -615,8 +638,6 @@ void lowestTwo(uint first, uint count, bool skipInf, uint from, uint stride, out
             d2 = d1;
             d1 = d;
             i1 = i;
-        } else if (!skipInf) {
-            d2 = min(d2, d);
         } else if (d < d2) {
             d2 = d;
         }
