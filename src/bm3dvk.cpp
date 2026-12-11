@@ -1985,7 +1985,7 @@ private:
 
     Sources getSources(int n, VSFrameContext* frameCtx) const;
     void uploadCosTable(VSCore* core);
-    template <typename Make>
+    template <typename Make> requires std::is_invocable_r_v<VkBuffer, Make&, int64_t>
     std::vector<WorkBuffers> createWorkBuffers(Make buffer) const;
     void recordConvert(const Recorder& rec, const ExecContext& ctx, std::span<const WorkBuffers> works, const Sources& sources, int frame) const;
     void recordStep(const Recorder& rec, std::span<const WorkBuffers> works, const Step& step) const;
@@ -2064,7 +2064,7 @@ void Filter::uploadCosTable(VSCore* core) {
 }
 
 // The working buffers of each stage for its plan.slots frames, each made by buffer from its size in bytes, which returns its handle.
-template <typename Make>
+template <typename Make> requires std::is_invocable_r_v<VkBuffer, Make&, int64_t>
 std::vector<WorkBuffers> Filter::createWorkBuffers(Make buffer) const {
     std::vector<WorkBuffers> works;
     for (const Stage& stage : stages_) {
@@ -2128,7 +2128,7 @@ void Filter::recordStep(const Recorder& rec, std::span<const WorkBuffers> works,
 
     // Each batch records a kernel of every stage that has rows left in it before the barrier, so that the stages overlap.
     for (int batch = 0; batch < batches; ++batch) {
-        const auto record = [&](auto dispatch) {
+        const auto record = [&]<typename D>(D dispatch) requires std::invocable<D&, size_t&, const Plan&, const int&, const int&> {
             for (size_t s = 0; s < stages_.size(); ++s) {
                 const Plan& plan = stages_[s].plan;
                 if (const int row0 = batch * plan.batchRows; row0 < plan.refRows)
