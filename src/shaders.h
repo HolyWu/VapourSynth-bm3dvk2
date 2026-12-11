@@ -1575,8 +1575,18 @@ uint statElem(uint s) {
 #define STORE_STAT(i, v) G(i).x = (v)
 #define LOAD_STAT(i) G(i).x
 #else
-#define STORE_STAT(i, v) G(i) = unpackFloat2x16(floatBitsToUint(v))
-#define LOAD_STAT(i) uintBitsToFloat(packFloat2x16(G(i)))
+// Half precision moves may quiet NaNs, alter infinities and ignore the sign of zero, so a low half of any such pattern is stored with bit 14 flipped, flagged
+// in the sign bit, which a sum of squares leaves clear.
+uint encodeStat(uint u) {
+    const uint low = u & 0xFFFFu;
+    return (low & 0x7C00u) == 0x7C00u || (low & 0x7FFFu) == 0u ? u ^ 0x80004000u : u;
+}
+
+uint decodeStat(uint u) {
+    return u >= 0x80000000u ? u ^ 0x80004000u : u;
+}
+#define STORE_STAT(i, v) G(i) = unpackFloat2x16(encodeStat(floatBitsToUint(v)))
+#define LOAD_STAT(i) uintBitsToFloat(decodeStat(packFloat2x16(G(i))))
 #endif
 #endif
 
