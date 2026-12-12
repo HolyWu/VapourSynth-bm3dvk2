@@ -332,7 +332,7 @@ int searchBoundary(int pos, int boundary, int range, int step) {
     return pos > boundary ? pos - r : pos + r;
 }
 
-// The search window around center.
+// The search window around center as left, top, columns and rows, clipped in whole steps to the block positions within the frame.
 ivec4 windowAround(ivec2 center, int range, int step) {
     range = range / step * step;
     const int l = searchBoundary(center.x, 0, range, step);
