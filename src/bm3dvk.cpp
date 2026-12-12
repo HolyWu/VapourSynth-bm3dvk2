@@ -97,7 +97,7 @@ constexpr int64_t matchBudget = int64_t{256} << 20;
 constexpr uint32_t maxBindings = 7;
 constexpr int64_t countBytes = sizeof(uint32_t);
 constexpr int64_t accPlanes = 2; // numerator and denominator per pixel
-constexpr int64_t accBytes = sizeof(float) * accPlanes;
+constexpr int64_t accBytes = static_cast<int64_t>(sizeof(float)) * accPlanes;
 
 // Descriptor bindings, as declared by the kernels in shaders.h.
 constexpr uint32_t bindIn = 0;
@@ -730,7 +730,7 @@ int64_t batchTiles(const Plan& plan, int rows) {
 
 // A group member (MATCH_T in shaders.h): packed position, and window frame when filtering temporally.
 int64_t matchBytes(const Params& p) {
-    return sizeof(uint32_t) * (p.radius > 0 ? 2 : 1);
+    return static_cast<int64_t>(sizeof(uint32_t)) * (p.radius > 0 ? 2 : 1);
 }
 
 // A window buffer of a plane per ring slot, padded past the last plane: items read up to (ny - 1) * step rows past the bottom edge, and full-search items of
@@ -816,7 +816,7 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
 
     // Mirrors the shared arrays of the normalize kernel.
     const int64_t normalizeSpan = imageTile + p.blockSize - 1;
-    plan.normalizeShared = (normalizeSpan + imageTile) * normalizeSpan * sizeof(float);
+    plan.normalizeShared = (normalizeSpan + imageTile) * normalizeSpan * static_cast<int64_t>(sizeof(float));
     if (plan.normalizeShared > gpu.maxSharedMemory)
         fail("\"block_size\" is too large for the device's shared memory");
 
@@ -867,7 +867,7 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
         ++plan.fullPitch;
     // A single chunk holds the candidates of every search without item padding, and stages the merges of the rest set in its first 4 * GROUP words; shared
     // memory bounds how many workgroups an SM runs, so every word counts.
-    const int64_t list = int64_t{p.groupSize} * sizeof(uint32_t);
+    const int64_t list = int64_t{p.groupSize} * static_cast<int64_t>(sizeof(uint32_t));
     const auto exactCandidatesOf = [&](int psCols, int psRows) {
         return std::max(int64_t{plan.fullPitch} * plan.fullRows,
                         p.radius > 0 ? std::max(int64_t{psCols} * psRows * p.psNum, int64_t{p.groupSize} * 4) : int64_t{0});
@@ -899,10 +899,10 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
     const auto bmShared = [&](int windows, int subgroups, int64_t chunk, bool singleChunk) {
         if (plan.noMatching)
             return int64_t{0};
-        const int64_t perSubgroup = (plan.bmRefInRegs ? 0 : int64_t{p.blockSize} * divCeil(p.blockSize, 4) * 4 * sizeof(float)) +
-                                    int64_t{windows} * 4 * sizeof(uint32_t) + chunk * sizeof(uint32_t) +
+        const int64_t perSubgroup = (plan.bmRefInRegs ? 0 : int64_t{p.blockSize} * divCeil(p.blockSize, 4) * 4 * static_cast<int64_t>(sizeof(float))) +
+                                    int64_t{windows} * 4 * static_cast<int64_t>(sizeof(uint32_t)) + chunk * static_cast<int64_t>(sizeof(uint32_t)) +
                                     list * (plan.bmSlotKeys && singleChunk ? 1 : 2) + (singleChunk ? 0 : list * (p.radius > 0 ? 4 : 2)) +
-                                    (p.radius > 0 ? list * 4 + int64_t{p.psNum} * 2 * sizeof(uint32_t) : 0);
+                                    (p.radius > 0 ? list * 4 + int64_t{p.psNum} * 2 * static_cast<int64_t>(sizeof(uint32_t)) : 0);
         return perSubgroup * subgroups + (plan.bmRefInRegs ? 1 : 2) * 12;
     };
     plan.psRowMajor = laneSpacing(plan.psCols, sg) > 2;
@@ -985,7 +985,7 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
     plan.blockPadded = 2 * halfBlock + (elementBytes == 8 ? 1 : 0);
     plan.groupBytes = int64_t{p.groupSize} * halfBlock * plan.blockPadded * elementBytes * (p.wiener ? 2 : 1) * (plan.pingpong ? 2 : 1);
     // Wiener groups with a codelet z-pass keep the subgroup sums of the shrinkage in their own data unless the group is in memory (see STAT_IN_REF).
-    const int64_t partialShared = std::max(filterWorkgroupLimit / sg, 1) * sizeof(float);
+    const int64_t partialShared = std::max(filterWorkgroupLimit / sg, 1) * static_cast<int64_t>(sizeof(float));
     const int64_t filterFixedShared = p.wiener && p.groupSize <= dct::maxCodeletSize ? 0 : partialShared;
     plan.globalGroup = plan.groupBytes + filterFixedShared > gpu.maxSharedMemory;
     const int64_t groupShared = plan.globalGroup ? partialShared : plan.groupBytes + filterFixedShared;
