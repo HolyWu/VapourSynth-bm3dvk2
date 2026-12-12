@@ -1459,8 +1459,13 @@ uvec2 member(uint z) {
 #endif
 }
 
-// Thresholds (basic) or noise variances (Wiener) of the plane, indexed by the number of zero frequency axes.
-float coef[4];
+// Thresholds (basic), in the precision of the spectra, or noise variances (Wiener) of the plane, indexed by the number of zero frequency axes.
+#if WIENER
+#define COEF_T float
+#else
+#define COEF_T S
+#endif
+COEF_T coef[4];
 
 void accumulate(uint i, float v) {
 #if FLOAT_ATOMICS
@@ -1512,7 +1517,7 @@ uint flagCount(uint z, uint y, uint x) {
 
 // Hard thresholding of the coefficient at (z, y, x), counting the retained coefficients.
 S threshold(S v, uint z, uint y, uint x, inout float stat) {
-    const bool keep = abs(float(v)) > coef[flagCount(z, y, x)];
+    const bool keep = abs(v) > coef[flagCount(z, y, x)];
     stat += keep ? 1.0 : 0.0;
     return keep ? v : S(0);
 }
@@ -1528,9 +1533,11 @@ S wienerWeight(S r, uint z, uint y, uint x, inout float stat) {
 
 // The same on T elements, rows 2p and 2p + 1; the padding row of odd blocks is zeroed and not counted.
 T threshold(T v, uint z, uint p, uint x, inout float stat) {
-    [[unroll]] for (uint c = 0; c < 2; ++c)
-        v[c] = p * 2 + c < BLOCK ? threshold(v[c], z, p * 2 + c, x, stat) : S(0);
-    return v;
+    bvec2 keep = greaterThan(abs(v), T(coef[flagCount(z, p * 2, x)], coef[flagCount(z, p * 2 + 1, x)]));
+    keep.y = keep.y && p * 2 + 1 < BLOCK;
+    const T kept = T(keep);
+    stat += float(kept.x + kept.y);
+    return v * kept;
 }
 
 T wienerWeight(T r, uint z, uint p, uint x, inout float stat) {
@@ -1951,7 +1958,7 @@ void main() {
     plane = activePlanes[gl_WorkGroupID.y];
     float coefTable[PLANES * 4] = float[](COEF_TABLE);
     [[unroll]] for (uint i = 0; i < 4; ++i)
-        coef[i] = coefTable[plane * 4 + i];
+        coef[i] = COEF_T(coefTable[plane * 4 + i]);
 #if GLOBAL_GROUP
     groupBase = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * BUF_T * (PINGPONG + 1);
 #endif

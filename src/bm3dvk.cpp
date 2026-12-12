@@ -787,6 +787,16 @@ std::pair<int, int> itemShape(int cols, int rows, int windows, int step, int blo
     return best;
 }
 
+// The largest half precision value not above v >= 0: a half precision value exceeds it exactly when it exceeds v.
+float halfBelow(float v) {
+    constexpr float halfMax = 65504.0f;
+    if (v >= halfMax)
+        return halfMax;
+    // Normal halves of exponent e step by 2^(e - 10), subnormal ones by 2^-24; ilogb, which raises FE_INVALID for 0, sees only the former.
+    const float step = v < 0x1p-14f ? 0x1p-24f : std::ldexp(1.0f, std::ilogb(v) - 10);
+    return std::floor(v / step) * step;
+}
+
 // The plan of the stage filtering `planes` of vi, p.activeMask holding the planes it filters. A chroma stage's windows hold the luma plane reduced to the
 // chroma planes' size as plane 0, besides the chroma planes.
 Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const Gpu& gpu) {
@@ -825,6 +835,9 @@ Plan makePlan(const Params& p, const VSVideoInfo& vi, StagePlanes planes, const 
             plan.coef[plane * 4 + flag] = static_cast<float>(p.wiener ? std::max(sigma * sigma * (1 << flag), double{std::numeric_limits<float>::min()})
                                                                      : sigma * p.lambda * thresholdFactors[flag]);
     }
+    // Half precision spectra are thresholded in half precision, at the same decisions.
+    if (plan.fp16Math && !p.wiener)
+        std::ranges::transform(plan.coef, plan.coef.begin(), halfBelow);
 
     // Mirrors the shared arrays of the blockMatch kernel.
     const auto sg = static_cast<int>(gpu.subgroupSize);
