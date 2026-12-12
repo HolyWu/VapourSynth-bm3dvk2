@@ -11,8 +11,6 @@ jobs:
           runs-on: ubuntu-latest
         - arch: linux_aarch64
           runs-on: ubuntu-26.04-arm
-        - arch: macosx_x86_64
-          runs-on: macos-26-intel
         - arch: macosx_arm64
           runs-on: macos-26
       fail-fast: false
