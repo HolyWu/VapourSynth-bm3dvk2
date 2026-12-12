@@ -1608,11 +1608,11 @@ public:
     // The query pair of a dispatch about to be recorded, its first timestamp written.
     std::optional<uint32_t> begin(VkCommandBuffer cmd, const char* name) {
         // Stops counting once full, so that the counter never wraps around to queries already written.
-        if (next_.load(std::memory_order_relaxed) >= capacity / 2)
+        const uint32_t pair = next_.load(std::memory_order_relaxed) < capacity / 2 ? next_.fetch_add(1, std::memory_order_relaxed) : capacity / 2;
+        if (pair >= capacity / 2) {
+            untimed_.fetch_add(1, std::memory_order_relaxed);
             return std::nullopt;
-        const uint32_t pair = next_.fetch_add(1, std::memory_order_relaxed);
-        if (pair >= capacity / 2)
-            return std::nullopt;
+        }
         names_[pair] = name;
         vk_->vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool_, pair * 2);
         return pair;
@@ -1620,7 +1620,7 @@ public:
 
     void end(VkCommandBuffer cmd, uint32_t pair) const { vk_->vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool_, pair * 2 + 1); }
 
-    // Average and total time per kernel; call once every timed submission has completed.
+    // Average and total time per kernel, and how many commands went untimed; call once every timed submission has completed.
     std::string report() const {
         const uint32_t pairs = std::min(next_.load(), capacity / 2);
         if (pairs == 0)
@@ -1646,11 +1646,13 @@ public:
         for (const auto& [name, total] : totals)
             s += "\n  "s.append(name) + ": " + std::to_string(total.first / total.second) + " ms x " + std::to_string(total.second) + " = " +
                  std::to_string(total.first) + " ms";
+        if (const uint64_t untimed = untimed_.load(); untimed > 0)
+            s += "\n  " + std::to_string(untimed) + " commands recorded past the timer's capacity of " + std::to_string(capacity / 2) + " went untimed";
         return s;
     }
 
 private:
-    static constexpr uint32_t capacity = 1 << 17;
+    static constexpr uint32_t capacity = 1 << 18;
 
     const VSVulkanFunctions* vk_{};
     VkDevice device_{VK_NULL_HANDLE};
@@ -1658,6 +1660,7 @@ private:
     float period_{};
     uint64_t timestampMask_{};
     std::atomic<uint32_t> next_{};
+    std::atomic<uint64_t> untimed_{};
     std::vector<const char*> names_;
 };
 
