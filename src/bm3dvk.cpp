@@ -1544,7 +1544,7 @@ public:
     void writes(VSFrame* frame, int plane) const noexcept { vkapi_->gpuExecWritesPlane(context_, frame, plane); }
 
     // Hands a per-submission buffer to the context, which destroys it once the submission completes.
-    VkBuffer retain(GpuBuffer&& buffer) const noexcept {
+    VkBuffer retain(GpuBuffer buffer) const noexcept {
         vkapi_->gpuExecUsesBuffer(context_, buffer.owner.release());
         return buffer.buffer;
     }
